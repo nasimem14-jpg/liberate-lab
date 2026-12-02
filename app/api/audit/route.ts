@@ -478,7 +478,7 @@ async function callAgent(
       body: JSON.stringify({
         model,
         temperature: 0.1,
-        max_tokens: 1100,
+        max_completion_tokens: 1600,
         response_format: { type: "json_object" },
         messages: [
           { role: "system", content: system },
