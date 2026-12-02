@@ -1,6 +1,6 @@
 "use client";
 import { useMemo, useState } from "react";
-import { ... } from "../lib/agents";
+import { AGENTS } from "../lib/agents";
 
 type Finding = { severity: string; title: string; detail: string; recommendation: string; agent?: string };
 type AgentResult = { id: number; name: string; status: string; summary: string; score: number | null; findings: Finding[]; error?: string };
