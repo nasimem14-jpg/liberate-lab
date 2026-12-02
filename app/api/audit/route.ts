@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { ... } from "../../../lib/agents";
+import { AGENTS } from "../../../lib/agents";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
