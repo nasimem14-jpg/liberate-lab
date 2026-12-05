@@ -7,7 +7,8 @@ const STOP = new Set("para por con sin los las una uno del que como más sobre e
 
 function tokens(text: string): Set<string> {
   const plain = text.toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "");
-  return new Set((plain.match(/[a-z0-9]+/g) || []).filter(t => t.length > 2 && !STOP.has(t)));
+  const words: string[] = plain.match(/[a-z0-9]+/g) || [];
+  return new Set(words.filter(t => t.length > 2 && !STOP.has(t)));
 }
 
 function similarity(a: Set<string>, b: Set<string>): number {
