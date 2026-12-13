@@ -16,6 +16,8 @@ export type WorkerDeps = {
   hardLimitMs?: number;
   leaseSeconds?: number;
   crawlTimeoutMs?: number;
+  /** Se llama cuando la auditoría termina en "failed" (p. ej. para devolver lo cobrado). */
+  onFailed?: (jobId: string) => Promise<void>;
   sleep?: (ms: number) => Promise<void>;
 };
 
@@ -41,6 +43,7 @@ export async function runSlice(jobId: string, owner: string, deps: WorkerDeps): 
         evidence = await withTimeout(deps.crawl(job.url), crawlTimeoutMs);
       } catch (error) {
         await store.release(jobId, owner, "failed", String(error).slice(0, 350));
+        await deps.onFailed?.(jobId).catch(err => console.error("onFailed:", String(err)));
         return { claimed: true };
       }
       await store.saveEvidence(jobId, owner, evidence);

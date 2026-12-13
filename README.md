@@ -34,3 +34,24 @@ Si se cierra la página o se corta una petición, vuelve a lanzar la misma URL d
 
 ## Pruebas
 `npm test`. Las de PostgreSQL necesitan `psql` y `TEST_DATABASE_URL` apuntando a una base **vacía y desechable**.
+
+## Cobros (opcional, apagados por defecto)
+Plan de un solo uso (1 € + impuestos, una auditoría) y plan mensual (15 € + impuestos, hasta 50 auditorías al mes) con Stripe. Sin `BILLING_ENABLED=true` la app funciona exactamente como antes.
+
+**Seguridad:** si `BILLING_ENABLED=true` y falta alguna variable, las auditorías se **bloquean** (nunca se regalan). Con los cobros activos, la ruta antigua `/api/audit` queda cerrada y cada auditoría solo la ve su propietario.
+
+### Configuración en Stripe (primero en modo de pruebas)
+1. Crea dos precios: **pago único 1 €** y **recurrente mensual 15 €**, ambos con comportamiento fiscal *exclusivo* (el impuesto se suma al pagar). Copia sus ids `price_...`.
+2. Webhook en `https://TU_DOMINIO/api/stripe/webhook` con los eventos: `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted`, `charge.refunded`, `charge.dispute.created`. Copia el secreto `whsec_...`.
+3. Activa el portal de clientes (Ajustes → Facturación → Portal de clientes) para que cada cliente pueda cancelar.
+4. Impuestos: si quieres que Stripe los calcule, activa Stripe Tax, registra dónde cobras y pon `STRIPE_AUTOMATIC_TAX=true`. En Stripe el importe puede aparecer con el nombre del impuesto; la interfaz de la app solo dice «+ impuestos».
+5. **Código de descuento:** crea un cupón y un código promocional en Stripe. Se escribe en la pantalla de pago; no hay que tocar el código.
+
+### Variables de entorno nuevas (no cambian las existentes)
+`BILLING_ENABLED=true`, `APP_URL` (origen https, sin ruta), `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PRICE_SINGLE`, `STRIPE_PRICE_MONTHLY`, `RESEND_API_KEY`, `EMAIL_FROM` (dominio verificado en Resend), `DATABASE_URL`. Opcionales: `MONTHLY_AUDIT_LIMIT` (50), `STRIPE_AUTOMATIC_TAX`, `STRIPE_REQUIRE_TERMS` (exige aceptar tus condiciones; configura su URL en Stripe).
+
+### Puesta en marcha
+Copia de seguridad de la base de datos, `DATABASE_URL=... npm run migrate` (la migración 002 solo añade tablas `liberate_*` y columnas opcionales) y después las variables. Prueba con claves `sk_test_` antes de pasar a producción.
+
+### Antes de cobrar de verdad
+Necesitas alta fiscal, condiciones de uso, política de privacidad y revisar con tu gestor el aviso de desistimiento que se muestra al pagar (`WITHDRAWAL_NOTICE` en `lib/billing/stripe.ts`). Si una auditoría falla porque la web no responde, se devuelve la auditoría gastada.

@@ -9,6 +9,17 @@ type EvidenceTotals = { httpStatus: number; title: string; headings: number; lin
 type EvidencePages = { pages: { status: number; title: string; headings: number; links: number; images: number; forms: number }[] } | null;
 type Audit = { results: AgentResult[]; model: string; evidence: EvidencePages; startedAt: number; total: number };
 
+type Account = {
+  billingEnabled: boolean;
+  unavailable?: boolean;
+  user: { email: string } | null;
+  plans?: { singleEur: number; monthlyEur: number; monthlyLimit: number };
+  credits?: number;
+  canStart?: boolean;
+  canPortal?: boolean;
+  subscription?: { status: string; periodEnd: string; used: number; limit: number; cancelAtPeriodEnd: boolean } | null;
+};
+
 const STORAGE_KEY = "liberate-job";
 const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -39,7 +50,7 @@ async function runJob(url: string, onCounts: (counts: Counts) => void): Promise<
     const previous = await request(`/api/jobs/${saved.id}`);
     // Solo se descarta si ya no existe o falló. Ante un error temporal se conserva para no repetir agentes.
     if (previous.ok && previous.data.status !== "failed") { id = saved.id; onCounts(previous.data.counts); }
-    else if (!previous.ok && previous.status !== 404 && previous.data.code !== "NO_DATABASE") throw new Error("No se pudo consultar la auditoría guardada. Pulsa de nuevo para reanudarla.");
+    else if (!previous.ok && ![401, 403, 404].includes(previous.status) && previous.data.code !== "NO_DATABASE") throw new Error("No se pudo consultar la auditoría guardada. Pulsa de nuevo para reanudarla.");
   }
   if (!id) {
     const created = await request("/api/jobs", { url });
@@ -108,7 +119,38 @@ export default function Home() {
   const completedPercent = report ? Math.round(report.agentsCompleted / report.agentsTotal * 100) : 0;
   const processed = counts ? counts.completed + counts.failed : 0;
 
-  useEffect(() => { const saved = readSaved(); if (saved) setUrl(saved.url); }, []);
+  const [account, setAccount] = useState<Account | null>(null);
+  const [email, setEmail] = useState("");
+  const [notice, setNotice] = useState("");
+
+  async function loadAccount() {
+    const r = await request("/api/me").catch(() => null);
+    const data = r?.ok ? (r.data as Account) : null;
+    if (data) setAccount(data);
+    return data;
+  }
+
+  useEffect(() => {
+    const saved = readSaved(); if (saved) setUrl(saved.url);
+    void (async () => {
+      const params = new URLSearchParams(location.search);
+      const token = params.get("token"); const pago = params.get("pago");
+      if (token) { const r = await request("/api/auth/verify", { token }); setNotice(r.ok ? "Sesión iniciada." : r.data.error || "No se pudo iniciar sesión."); }
+      if (token || pago) history.replaceState(null, "", location.pathname);
+      let data = await loadAccount();
+      if (pago === "cancelado") setNotice("Pago cancelado. No se ha cobrado nada.");
+      if (pago === "ok") {
+        setNotice("Pago recibido. Activando tu plan…");
+        for (let i = 0; i < 10 && data?.billingEnabled && !data.canStart; i++) { await wait(2000); data = await loadAccount(); }
+        setNotice(data?.canStart ? "Plan activado. Ya puedes lanzar tu análisis." : "El pago está en proceso. Recarga la página en unos minutos.");
+      }
+    })();
+  }, []);
+
+  async function sendLink() { const r = await request("/api/auth/request", { email }); setNotice(r.ok ? r.data.message : r.data.error || "No se pudo enviar el enlace."); }
+  async function buy(plan: "single" | "monthly") { const r = await request("/api/billing/checkout", { plan }); if (r.ok && r.data.url) location.href = r.data.url; else setNotice(r.data.error || "No se pudo iniciar el pago."); }
+  async function manage() { const r = await request("/api/billing/portal", {}); if (r.ok && r.data.url) location.href = r.data.url; else setNotice(r.data.error || "No se pudo abrir la gestión de la suscripción."); }
+  async function logout() { await request("/api/auth/logout", {}); setNotice(""); await loadAccount(); }
 
   async function runAudit() {
     setBusy(true); setError(""); setReport(null); setCounts(null);
@@ -117,7 +159,7 @@ export default function Home() {
       const summary = summarize(audit.results, audit.total);
       setReport({ target: url, generatedAt: new Date().toISOString(), model: audit.model, agentsTotal: audit.total, agentsCompleted: summary.completed, agentsFailed: summary.failed, agentsPending: audit.total - summary.completed - summary.failed, overallScore: summary.overallScore, durationSeconds: Math.round((Date.now() - audit.startedAt) / 1000), evidenceSummary: totals(audit.evidence), results: [...audit.results].sort((a, b) => a.id - b.id), priorityFindings: summary.findings.slice(0, 30), categories: summary.categories, conclusions: summary.conclusions, disclaimer: `Análisis heurístico basado en el HTML público de hasta 5 páginas. Los ${audit.total} agentes son evaluadores de IA, no ${audit.total} usuarios humanos ni navegadores. No hacen clic, no inician sesión ni prueban formularios o el chatbot. «Evidencia citada» indica que el fragmento existe en lo recogido, no que la conclusión esté demostrada. No es una auditoría de seguridad ni una evaluación clínica.` });
     } catch (e) { setError(e instanceof Error ? e.message : "No se pudo completar el análisis."); }
-    finally { setBusy(false); }
+    finally { setBusy(false); if (account?.billingEnabled) void loadAccount(); }
   }
 
   function exportReport() {
@@ -137,6 +179,21 @@ export default function Home() {
       {busy && <div className="busy"><div className="spinner"/><div><b>{counts ? `${counts.completed} completados · ${counts.pending} pendientes · ${counts.failed} fallidos` : "Preparando la auditoría…"}</b><span>Los agentes se ejecutan de {AGENT_CONCURRENCY} en {AGENT_CONCURRENCY}. No cierres esta página.</span><div className="progress"><i style={{ width: `${counts ? processed / counts.total * 100 : 0}%` }}/></div></div></div>}
       {error && <div className="error"><b>No se pudo completar el análisis</b><span>{error}</span></div>}
     </section>
+    {account?.billingEnabled && <section className="accountBox" id="cuenta">
+      {account.unavailable ? <p>El cobro no está disponible ahora mismo. Inténtalo más tarde.</p> : <>
+        {notice && <p className="notice">{notice}</p>}
+        {!account.user ? <div><div className="eyebrow">TU CUENTA</div><h3>Accede para analizar tu web</h3><p className="muted">Escribe tu email y te enviamos un enlace de acceso. Sin contraseñas.</p><div className="accountRow"><input type="email" value={email} onChange={e => setEmail(e.target.value)} onKeyDown={e => { if (e.key === "Enter" && email.includes("@")) void sendLink(); }} placeholder="tu@email.com" aria-label="Tu email"/><button onClick={() => void sendLink()} disabled={!email.includes("@")}>Enviar enlace</button></div></div>
+        : <div>
+          <div className="accountTop"><div><div className="eyebrow">TU CUENTA</div><b>{account.user.email}</b></div><button className="linkBtn" onClick={() => void logout()}>Cerrar sesión</button></div>
+          <p className="accountStatus">{account.subscription ? `Plan mensual activo · ${account.subscription.used} de ${account.subscription.limit} auditorías usadas este periodo · ${account.subscription.cancelAtPeriodEnd ? "termina" : "se renueva"} el ${new Date(account.subscription.periodEnd).toLocaleDateString("es-ES")}` : ""}{account.subscription && (account.credits ?? 0) > 0 ? " · " : ""}{(account.credits ?? 0) > 0 ? `${account.credits} auditoría${account.credits === 1 ? "" : "s"} de un solo uso disponible${account.credits === 1 ? "" : "s"}` : ""}{!account.subscription && !(account.credits ?? 0) ? "No tienes auditorías disponibles." : ""}</p>
+          {account.plans && <div className="plans">
+            <article className="plan"><span className="eyebrow">AUDITORÍA ÚNICA</span><strong>{account.plans.singleEur} €</strong><small>+ impuestos · un solo pago</small><p>Una auditoría completa con los {AGENTS.length} agentes.</p><button onClick={() => void buy("single")}>Comprar una auditoría</button></article>
+            <article className="plan featured"><span className="eyebrow">PLAN MENSUAL</span><strong>{account.plans.monthlyEur} €<em> /mes</em></strong><small>+ impuestos · cancela cuando quieras</small><p>Hasta {account.plans.monthlyLimit} auditorías al mes (uso razonable).</p>{account.subscription ? <button onClick={() => void manage()}>Gestionar suscripción</button> : <button onClick={() => void buy("monthly")}>Suscribirme</button>}</article>
+          </div>}
+          {account.canPortal && !account.subscription && <p className="muted"><button className="linkBtn" onClick={() => void manage()}>Ver facturas y datos de pago</button></p>}
+        </div>}
+      </>}
+    </section>}
     <section className="introStats"><div><strong>{AGENTS.length}</strong><span>AGENTES EXPERTOS</span></div><div><strong>{CATEGORIES.length}</strong><span>ÁREAS DE EVALUACIÓN</span></div><div><strong>{AGENT_CONCURRENCY}</strong><span>ANÁLISIS SIMULTÁNEOS</span></div><div><strong>1</strong><span>INFORME UNIFICADO</span></div></section>
     <section className="agentsSection"><div className="sectionHead"><div><div className="eyebrow">EL EQUIPO</div><h2>{AGENTS.length} perspectivas especializadas</h2><p>Cada agente tiene un rol y un criterio de evaluación distinto.</p></div><div className="count">{AGENTS.length} <span>AGENTES</span></div></div><div className="agentGrid">{AGENTS.map(a => <article className="agent" key={a.id}><span className="agentNum">{String(a.id).padStart(2, "0")}</span><div><b>{a.name}</b><small>{a.role}</small></div></article>)}</div></section>
     {report && <section className="report" id="report"><div className="sectionHead"><div><div className="eyebrow">RESULTADO DEL ANÁLISIS</div><h2>Informe de evaluación</h2><p className="muted">{report.target} · {new Date(report.generatedAt).toLocaleString("es-ES")}</p></div><button className="download" onClick={exportReport}>↓ Exportar informe JSON</button></div>

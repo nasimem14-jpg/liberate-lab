@@ -17,6 +17,7 @@ export type Job = {
   model: string;
   status: "queued" | "running" | "completed" | "failed";
   evidence: PageEvidence[] | null;
+  user_id?: string | null;
   agents_total: number;
   error: string | null;
   created_at: string;
