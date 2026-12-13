@@ -50,12 +50,34 @@ export function createBillingStore(query: Query) {
       return Number(rows[0]?.n ?? 0);
     },
 
-    async createLoginToken(hash: string, email: string): Promise<void> {
+    async countLoginTokensByIp(ipHash: string, minutes: number): Promise<number> {
+      const rows = await query(
+        "SELECT count(*)::int AS n FROM liberate_login_tokens WHERE ip_hash = $1 AND created_at > clock_timestamp() - make_interval(mins => $2::int)",
+        [ipHash, minutes]
+      );
+      return Number(rows[0]?.n ?? 0);
+    },
+
+    /** Email del enlace si sigue siendo válido, sin gastarlo (para pedir confirmación antes de entrar). */
+    async peekLoginToken(hash: string): Promise<string | null> {
+      const rows = await query(
+        "SELECT email FROM liberate_login_tokens WHERE token_hash = $1 AND used_at IS NULL AND expires_at > clock_timestamp()",
+        [hash]
+      );
+      return rows[0]?.email ?? null;
+    },
+
+    /** Si algo falla justo después de gastar el enlace, se devuelve para que el usuario pueda reintentar. */
+    async releaseLoginToken(hash: string): Promise<void> {
+      await query("UPDATE liberate_login_tokens SET used_at = NULL WHERE token_hash = $1", [hash]);
+    },
+
+    async createLoginToken(hash: string, email: string, ipHash: string | null = null): Promise<void> {
       await query("DELETE FROM liberate_login_tokens WHERE expires_at < now() - interval '1 day'");
       await query(
-        `INSERT INTO liberate_login_tokens (token_hash, email, expires_at)
-         VALUES ($1, $2, clock_timestamp() + make_interval(mins => $3::int))`,
-        [hash, email, LOGIN_MINUTES]
+        `INSERT INTO liberate_login_tokens (token_hash, email, expires_at, ip_hash)
+         VALUES ($1, $2, clock_timestamp() + make_interval(mins => $3::int), $4)`,
+        [hash, email, LOGIN_MINUTES, ipHash]
       );
     },
 
@@ -139,19 +161,23 @@ export function createBillingStore(query: Query) {
     /** Idempotente: la misma sesión de pago nunca crea dos créditos. */
     async grantCredit(userId: string, sessionId: string, paymentIntent: string | null): Promise<boolean> {
       const rows = await query(
-        `INSERT INTO liberate_credits (id, user_id, stripe_session_id, payment_intent)
-         VALUES ($1::uuid, $2::uuid, $3, $4)
+        `INSERT INTO liberate_credits (id, user_id, stripe_session_id, payment_intent, revoked_at)
+         VALUES ($1::uuid, $2::uuid, $3, $4::text,
+                 CASE WHEN EXISTS (SELECT 1 FROM liberate_revoked_payments WHERE payment_intent = $4::text) THEN now() END)
          ON CONFLICT (stripe_session_id) DO NOTHING RETURNING id`,
         [randomUUID(), userId, sessionId, paymentIntent]
       );
       return rows.length > 0;
     },
 
-    /** Un reembolso o disputa retira el crédito, pero solo si todavía no se ha usado. */
+    /**
+     * Un reembolso o disputa retira el crédito (usado o no, para que no pueda volver con una devolución)
+     * y deja anotado el pago por si el aviso del cobro llega más tarde.
+     */
     async revokeCredit(paymentIntent: string): Promise<boolean> {
+      await query("INSERT INTO liberate_revoked_payments (payment_intent) VALUES ($1) ON CONFLICT (payment_intent) DO NOTHING", [paymentIntent]);
       const rows = await query(
-        `UPDATE liberate_credits SET revoked_at = now()
-          WHERE payment_intent = $1 AND revoked_at IS NULL AND consumed_at IS NULL RETURNING id`,
+        "UPDATE liberate_credits SET revoked_at = now() WHERE payment_intent = $1 AND revoked_at IS NULL RETURNING id",
         [paymentIntent]
       );
       return rows.length > 0;
@@ -173,7 +199,10 @@ export function createBillingStore(query: Query) {
            cancel_at_period_end = EXCLUDED.cancel_at_period_end,
            last_event_created = EXCLUDED.last_event_created,
            updated_at = now()
-         WHERE s.last_event_created <= EXCLUDED.last_event_created RETURNING stripe_subscription_id`,
+         WHERE s.last_event_created < EXCLUDED.last_event_created
+            OR (s.last_event_created = EXCLUDED.last_event_created
+                AND EXCLUDED.status IN ('canceled','unpaid','past_due','incomplete_expired'))
+         RETURNING stripe_subscription_id`,
         [sub.id, sub.userId, sub.customerId, sub.status, sub.periodStart, sub.periodEnd, sub.cancelAtPeriodEnd, sub.eventCreated]
       );
     },
@@ -263,6 +292,18 @@ export function createBillingStore(query: Query) {
           e.kind === "subscription" ? e.period : null
         ]
       );
+    },
+
+    /** Red de seguridad: devuelve lo gastado en auditorías fallidas cuya devolución se perdió a medias. */
+    async refundPendingFailures(userId: string): Promise<number> {
+      const rows = await query(
+        `SELECT id FROM liberate_audit_jobs
+          WHERE user_id = $1::uuid AND status = 'failed' AND entitlement IS NOT NULL AND entitlement_refunded = false LIMIT 20`,
+        [userId]
+      );
+      let refunded = 0;
+      for (const row of rows) if (await this.refundFailedJob(row.id)) refunded++;
+      return refunded;
     },
 
     /** Se llama cuando una auditoría termina en "failed": se devuelve lo gastado, una sola vez. */

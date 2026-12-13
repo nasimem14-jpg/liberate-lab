@@ -122,6 +122,7 @@ export default function Home() {
   const [account, setAccount] = useState<Account | null>(null);
   const [email, setEmail] = useState("");
   const [notice, setNotice] = useState("");
+  const [pending, setPending] = useState<{ token: string; email: string } | null>(null);
 
   async function loadAccount() {
     const r = await request("/api/me").catch(() => null);
@@ -135,7 +136,8 @@ export default function Home() {
     void (async () => {
       const params = new URLSearchParams(location.search);
       const token = params.get("token"); const pago = params.get("pago");
-      if (token) { const r = await request("/api/auth/verify", { token }); setNotice(r.ok ? "Sesión iniciada." : r.data.error || "No se pudo iniciar sesión."); }
+      // El enlace no inicia sesión solo: se pide confirmar a qué cuenta se entra (evita entrar en la cuenta de otra persona).
+      if (token) { const r = await request("/api/auth/peek", { token }); if (r.ok) setPending({ token, email: r.data.email }); else setNotice(r.data.error || "El enlace no es válido."); }
       if (token || pago) history.replaceState(null, "", location.pathname);
       let data = await loadAccount();
       if (pago === "cancelado") setNotice("Pago cancelado. No se ha cobrado nada.");
@@ -147,6 +149,12 @@ export default function Home() {
     })();
   }, []);
 
+  async function confirmLogin() {
+    if (!pending) return;
+    const r = await request("/api/auth/verify", { token: pending.token });
+    setPending(null); setNotice(r.ok ? "Sesión iniciada." : r.data.error || "No se pudo iniciar sesión.");
+    await loadAccount();
+  }
   async function sendLink() { const r = await request("/api/auth/request", { email }); setNotice(r.ok ? r.data.message : r.data.error || "No se pudo enviar el enlace."); }
   async function buy(plan: "single" | "monthly") { const r = await request("/api/billing/checkout", { plan }); if (r.ok && r.data.url) location.href = r.data.url; else setNotice(r.data.error || "No se pudo iniciar el pago."); }
   async function manage() { const r = await request("/api/billing/portal", {}); if (r.ok && r.data.url) location.href = r.data.url; else setNotice(r.data.error || "No se pudo abrir la gestión de la suscripción."); }
@@ -182,6 +190,7 @@ export default function Home() {
     {account?.billingEnabled && <section className="accountBox" id="cuenta">
       {account.unavailable ? <p>El cobro no está disponible ahora mismo. Inténtalo más tarde.</p> : <>
         {notice && <p className="notice">{notice}</p>}
+        {pending && <div className="notice"><b>¿Entrar como {pending.email}?</b> Solo continúa si has pedido tú este enlace. <div className="accountRow"><button onClick={() => void confirmLogin()}>Continuar</button><button className="linkBtn" onClick={() => setPending(null)}>Cancelar</button></div></div>}
         {!account.user ? <div><div className="eyebrow">TU CUENTA</div><h3>Accede para analizar tu web</h3><p className="muted">Escribe tu email y te enviamos un enlace de acceso. Sin contraseñas.</p><div className="accountRow"><input type="email" value={email} onChange={e => setEmail(e.target.value)} onKeyDown={e => { if (e.key === "Enter" && email.includes("@")) void sendLink(); }} placeholder="tu@email.com" aria-label="Tu email"/><button onClick={() => void sendLink()} disabled={!email.includes("@")}>Enviar enlace</button></div></div>
         : <div>
           <div className="accountTop"><div><div className="eyebrow">TU CUENTA</div><b>{account.user.email}</b></div><button className="linkBtn" onClick={() => void logout()}>Cerrar sesión</button></div>

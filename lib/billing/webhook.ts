@@ -7,18 +7,19 @@ export type Outcome = "handled" | "ignored" | "duplicate";
 
 const iso = (seconds: number) => new Date(seconds * 1000).toISOString();
 
-async function resolveUser(store: BillingStore, userId: unknown, customerId: unknown) {
+/** Con la etiqueta de la app, un usuario desconocido lanza un error (Stripe reintenta); sin ella, se ignora. */
+async function resolveUser(store: BillingStore, userId: unknown, customerId: unknown, ours: boolean) {
   const byId = typeof userId === "string" ? await store.getUser(userId) : null;
   if (byId) return byId;
   const byCustomer = typeof customerId === "string" ? await store.findUserByCustomer(customerId) : null;
-  // Si no se encuentra, se lanza un error: Stripe reintentará el aviso más tarde.
-  if (!byCustomer) throw new Error("Pago de un usuario desconocido.");
-  return byCustomer;
+  if (byCustomer) return byCustomer;
+  if (ours) throw new Error("Pago de un usuario desconocido.");
+  return null;
 }
 
 async function onCheckout(session: any, store: BillingStore): Promise<Outcome> {
   if (session?.metadata?.app !== APP_TAG) return "ignored";
-  const user = await resolveUser(store, session.metadata.user_id ?? session.client_reference_id, session.customer);
+  const user = (await resolveUser(store, session.metadata.user_id ?? session.client_reference_id, session.customer, true))!;
   if (typeof session.customer === "string") await store.setCustomer(user.id, session.customer);
 
   // "no_payment_required" ocurre con un código de descuento del 100 %.
@@ -30,10 +31,12 @@ async function onCheckout(session: any, store: BillingStore): Promise<Outcome> {
 }
 
 async function onSubscription(sub: any, created: number, store: BillingStore, config: BillingConfig): Promise<Outcome> {
-  const ours = sub?.metadata?.app === APP_TAG || sub?.items?.data?.some((item: any) => item?.price?.id === config.priceMonthly);
-  if (!ours) return "ignored";
+  const tagged = sub?.metadata?.app === APP_TAG;
+  if (!tagged && !sub?.items?.data?.some((item: any) => item?.price?.id === config.priceMonthly)) return "ignored";
 
-  const user = await resolveUser(store, sub.metadata?.user_id, sub.customer);
+  // Una suscripción creada fuera de la app (Panel de Stripe, enlace de pago) no se puede asignar: se ignora.
+  const user = await resolveUser(store, sub.metadata?.user_id, sub.customer, tagged);
+  if (!user) return "ignored";
   // Según la versión de la API de Stripe, el periodo viene en la suscripción o en su primer elemento.
   const item = sub.items?.data?.[0];
   const start = sub.current_period_start ?? item?.current_period_start;

@@ -15,7 +15,8 @@ export type BillingReply = Reply & { cookie?: { value: string; maxAge: number } 
 
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const PER_EMAIL_PER_HOUR = 5;
-const GLOBAL_PER_HOUR = 300;
+const PER_IP_PER_HOUR = 20;
+const GLOBAL_PER_HOUR = 1000;
 
 /** Sin cobros (user null) no hay propietario que comprobar; con cobros, la auditoría debe ser del usuario. */
 export const ownsJob = (user: Account | null, job: { user_id?: string | null } | null) =>
@@ -25,19 +26,21 @@ export async function authenticate(ctx: Ctx, sessionToken: string | undefined): 
   return sessionToken ? ctx.store.getSession(hashToken(sessionToken)) : null;
 }
 
-export async function requestLogin(ctx: Ctx, rawEmail: unknown): Promise<BillingReply> {
+export async function requestLogin(ctx: Ctx, rawEmail: unknown, ip: string | null = null): Promise<BillingReply> {
   const email = typeof rawEmail === "string" ? rawEmail.trim().toLowerCase() : "";
   if (email.length > 254 || !EMAIL.test(email)) return { status: 400, body: { error: "Introduce un email válido." } };
 
   // Mismo mensaje exista o no la cuenta, y límites para no usar el correo como arma de spam.
   const message = "Si el email es correcto, recibirás un enlace de acceso en unos segundos.";
+  const ipHash = ip ? hashToken(ip) : null;
   const tooMany =
     (await ctx.store.countLoginTokens(email, 60)) >= PER_EMAIL_PER_HOUR ||
+    (ipHash !== null && (await ctx.store.countLoginTokensByIp(ipHash, 60)) >= PER_IP_PER_HOUR) ||
     (await ctx.store.countLoginTokens(null, 60)) >= GLOBAL_PER_HOUR;
   if (tooMany) return { status: 200, body: { ok: true, message } };
 
   const token = newToken();
-  await ctx.store.createLoginToken(hashToken(token), email);
+  await ctx.store.createLoginToken(hashToken(token), email, ipHash);
   try {
     await sendLoginEmail(ctx.cfg, ctx.fetch, email, `${ctx.cfg.appUrl}/?token=${token}`);
   } catch {
@@ -50,10 +53,24 @@ export async function verifyLogin(ctx: Ctx, token: unknown): Promise<BillingRepl
   const email = typeof token === "string" && token.length < 200 ? await ctx.store.consumeLoginToken(hashToken(token)) : null;
   if (!email) return { status: 400, body: { error: "El enlace ha caducado o ya se usó. Pide uno nuevo." } };
 
-  const user = await ctx.store.upsertUser(email);
+  let user: Account;
   const session = newToken();
-  await ctx.store.createSession(hashToken(session), user.id);
+  try {
+    user = await ctx.store.upsertUser(email);
+    await ctx.store.createSession(hashToken(session), user.id);
+  } catch (error) {
+    await ctx.store.releaseLoginToken(hashToken(token as string)).catch(() => {});
+    throw error;
+  }
   return { status: 200, body: { ok: true, email: user.email }, cookie: { value: session, maxAge: SESSION_DAYS * 86400 } };
+}
+
+/** Dice a quién pertenece el enlace sin gastarlo, para que la página pida confirmación antes de entrar. */
+export async function peekLogin(ctx: Ctx, token: unknown): Promise<BillingReply> {
+  const email = typeof token === "string" && token.length < 200 ? await ctx.store.peekLoginToken(hashToken(token)) : null;
+  return email
+    ? { status: 200, body: { email } }
+    : { status: 400, body: { error: "El enlace ha caducado o ya se usó. Pide uno nuevo." } };
 }
 
 export async function logout(ctx: Ctx, sessionToken: string | undefined): Promise<BillingReply> {
@@ -65,6 +82,7 @@ export async function me(ctx: Ctx, user: Account | null): Promise<BillingReply> 
   const plans = { singleEur: SINGLE_PRICE_EUR, monthlyEur: MONTHLY_PRICE_EUR, monthlyLimit: ctx.cfg.monthlyLimit };
   if (!user) return { status: 200, body: { billingEnabled: true, user: null, plans } };
 
+  await ctx.store.refundPendingFailures(user.id).catch(() => {});
   const summary = await ctx.store.summary(user.id, ctx.cfg.monthlyLimit);
   const sub = summary.subscription;
   const canStart = summary.credits > 0 || (!!sub && sub.used < sub.limit);
@@ -116,6 +134,7 @@ export async function stripeWebhook(ctx: Ctx, payload: string, signature: string
 /** Crea una auditoría gastando una auditoría disponible del usuario. */
 export async function createPaidAudit(ctx: Ctx, user: Account, url: string, model: string): Promise<Reply> {
   const id = randomUUID();
+  await ctx.store.refundPendingFailures(user.id).catch(() => {});
   const granted = await ctx.store.consume(user.id, id, ctx.cfg.monthlyLimit);
   if (granted.status === "denied") {
     return granted.reason === "limit"

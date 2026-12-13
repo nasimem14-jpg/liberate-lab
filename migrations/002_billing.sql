@@ -14,6 +14,8 @@ CREATE TABLE IF NOT EXISTS liberate_login_tokens (
   used_at timestamptz,
   created_at timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE liberate_login_tokens ADD COLUMN IF NOT EXISTS ip_hash text;
+CREATE INDEX IF NOT EXISTS liberate_login_tokens_ip_idx ON liberate_login_tokens (ip_hash, created_at);
 CREATE INDEX IF NOT EXISTS liberate_login_tokens_email_idx ON liberate_login_tokens (email, created_at);
 
 CREATE TABLE IF NOT EXISTS liberate_sessions (
@@ -36,6 +38,12 @@ CREATE TABLE IF NOT EXISTS liberate_credits (
 );
 CREATE INDEX IF NOT EXISTS liberate_credits_user_idx ON liberate_credits (user_id);
 CREATE INDEX IF NOT EXISTS liberate_credits_payment_idx ON liberate_credits (payment_intent);
+
+-- Un reembolso puede llegar antes que el aviso del pago: se anota para no regalar el crédito después.
+CREATE TABLE IF NOT EXISTS liberate_revoked_payments (
+  payment_intent text PRIMARY KEY,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
 
 CREATE TABLE IF NOT EXISTS liberate_subscriptions (
   stripe_subscription_id text PRIMARY KEY,

@@ -302,3 +302,70 @@ test("iniciar el pago evita una segunda suscripción", { skip }, async () => {
   assert.equal((await startCheckout(ctx, user, "monthly")).status, 409);
   assert.equal(calls.length, before);
 });
+
+test("un reembolso que llega antes que el pago no deja un crédito gratis", { skip }, async () => {
+  const { ctx } = ctxFor();
+  const user = await newUser();
+  const paid = checkout(user.id);
+  const refund = { id: `evt_${randomUUID()}`, type: "charge.refunded", created: now(), data: { object: { refunded: true, payment_intent: paid.data.object.payment_intent } } };
+  await handleStripeEvent(refund, store, ctx.cfg);      // el reembolso se procesa primero
+  await handleStripeEvent(paid, store, ctx.cfg);        // y el aviso del pago llega después (reintento)
+  assert.equal((await store.summary(user.id, 50)).credits, 0);
+});
+
+test("un crédito reembolsado después de usarse no vuelve aunque la auditoría falle", { skip }, async () => {
+  const { ctx } = ctxFor();
+  const user = await newUser();
+  const paid = checkout(user.id);
+  await handleStripeEvent(paid, store, ctx.cfg);
+  const id = (await createPaidAudit(ctx, user, "https://caida.es/", "modelo")).body.id as string;
+  await handleStripeEvent({ id: `evt_${randomUUID()}`, type: "charge.refunded", created: now(), data: { object: { refunded: true, payment_intent: paid.data.object.payment_intent } } }, store, ctx.cfg);
+  await psql(`UPDATE liberate_audit_jobs SET status = 'failed' WHERE id = '${id}'`);
+  await store.refundFailedJob(id);
+  assert.equal((await store.summary(user.id, 50)).credits, 0);
+});
+
+test("eventos de suscripción del mismo segundo: una cancelación no se revierte", { skip }, async () => {
+  const { ctx } = ctxFor();
+  const user = await newUser();
+  const id = `sub_${randomUUID()}`;
+  const t = now();
+  await handleStripeEvent(subEvent(user.id, id, { status: "canceled", items: { data: [{ price: { id: "price_monthly" }, current_period_start: t - 86400, current_period_end: t + PERIOD }] } }, t, "customer.subscription.deleted"), store, ctx.cfg);
+  await handleStripeEvent(subEvent(user.id, id, { status: "active", items: { data: [{ price: { id: "price_monthly" }, current_period_start: t - 86400, current_period_end: t + PERIOD }] } }, t), store, ctx.cfg);
+  assert.equal((await store.summary(user.id, 50)).subscription, null);
+});
+
+test("si se pierde la devolución de una auditoría fallida, se recupera sola", { skip }, async () => {
+  const { ctx } = ctxFor();
+  const user = await newUser();
+  await grant(user.id, 1);
+  const id = (await createPaidAudit(ctx, user, "https://caida.es/", "modelo")).body.id as string;
+  await psql(`UPDATE liberate_audit_jobs SET status = 'failed' WHERE id = '${id}'`); // el proceso murió antes de devolver
+  const reply = await me(ctx, user);
+  assert.equal((reply.body as any).credits, 1);
+  assert.equal((reply.body as any).canStart, true);
+});
+
+test("suscripciones ajenas sin asignar se ignoran; las de la app con usuario desconocido se reintentan", { skip }, async () => {
+  const { ctx } = ctxFor();
+  const untagged = subEvent(randomUUID(), `sub_${randomUUID()}`, { metadata: {}, customer: "cus_nadie" });
+  assert.equal(await handleStripeEvent(untagged, store, ctx.cfg), "ignored");
+  await assert.rejects(handleStripeEvent(subEvent(randomUUID(), `sub_${randomUUID()}`, { customer: "cus_nadie" }), store, ctx.cfg), /desconocido/);
+});
+
+test("comprobar un enlace no lo gasta, y los límites por IP funcionan", { skip }, async () => {
+  const { ctx, calls } = ctxFor();
+  const { peekLogin } = await import("../lib/billing/service");
+  const email = `p${randomUUID()}@ejemplo.es`;
+  await requestLogin(ctx, email, "203.0.113.7");
+  const token = /token=([\w-]+)/.exec(JSON.parse(calls[0].body).text)![1];
+  assert.equal((await peekLogin(ctx, token)).body.email, email);
+  assert.equal((await peekLogin(ctx, token)).status, 200, "sigue disponible");
+  assert.equal((await verifyLogin(ctx, token)).status, 200);
+  assert.equal((await peekLogin(ctx, token)).status, 400, "ya gastado");
+
+  const ip = `198.51.100.${Math.floor(Math.random() * 200)}`;
+  const before = calls.length;
+  for (let i = 0; i < 25; i++) await requestLogin(ctx, `x${i}${randomUUID()}@ejemplo.es`, ip);
+  assert.equal(calls.length - before, 20, "máximo 20 enlaces por hora y por IP");
+});
