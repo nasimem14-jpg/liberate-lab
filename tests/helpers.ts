@@ -20,6 +20,5 @@ export const env = {
   STRIPE_WEBHOOK_SECRET: "whsec_test",
   STRIPE_PRICE_SINGLE: "price_single",
   STRIPE_PRICE_MONTHLY: "price_monthly",
-  RESEND_API_KEY: "re_x",
-  EMAIL_FROM: "Liberate Lab <hola@ejemplo.es>"
+
 };

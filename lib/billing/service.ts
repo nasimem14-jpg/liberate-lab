@@ -4,19 +4,15 @@ import { countResults } from "../audit/store";
 import type { Reply } from "../audit/service";
 import type { BillingConfig } from "./config";
 import { MONTHLY_PRICE_EUR, SINGLE_PRICE_EUR } from "./config";
-import { sendLoginEmail } from "./email";
 import type { Account, BillingStore } from "./store";
 import { createCheckoutSession, createPortalSession, verifyWebhookSignature, type Plan } from "./stripe";
-import { SESSION_DAYS, hashToken, newToken } from "./tokens";
+import { SESSION_DAYS, checkPassword, hashPassword, hashToken, newToken } from "./tokens";
 import { handleStripeEvent, type StripeEvent } from "./webhook";
 
 export type Ctx = { cfg: BillingConfig; store: BillingStore; fetch: typeof fetch };
 export type BillingReply = Reply & { cookie?: { value: string; maxAge: number } };
 
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
-const PER_EMAIL_PER_HOUR = 5;
-const PER_IP_PER_HOUR = 20;
-const GLOBAL_PER_HOUR = 1000;
 
 /** Sin cobros (user null) no hay propietario que comprobar; con cobros, la auditoría debe ser del usuario. */
 export const ownsJob = (user: Account | null, job: { user_id?: string | null } | null) =>
@@ -26,51 +22,56 @@ export async function authenticate(ctx: Ctx, sessionToken: string | undefined): 
   return sessionToken ? ctx.store.getSession(hashToken(sessionToken)) : null;
 }
 
-export async function requestLogin(ctx: Ctx, rawEmail: unknown, ip: string | null = null): Promise<BillingReply> {
-  const email = typeof rawEmail === "string" ? rawEmail.trim().toLowerCase() : "";
-  if (email.length > 254 || !EMAIL.test(email)) return { status: 400, body: { error: "Introduce un email válido." } };
+const MIN_PASSWORD = 10;
+const WINDOW_MIN = 15;
+const FAILS_PER_EMAIL = 10;
+const FAILS_PER_IP = 30;
+const SIGNUPS_PER_IP_PER_HOUR = 10;
+const tooMany: BillingReply = { status: 429, body: { error: "Demasiados intentos. Espera unos minutos y vuelve a probar." } };
 
-  // Mismo mensaje exista o no la cuenta, y límites para no usar el correo como arma de spam.
-  const message = "Si el email es correcto, recibirás un enlace de acceso en unos segundos.";
-  const ipHash = ip ? hashToken(ip) : null;
-  const tooMany =
-    (await ctx.store.countLoginTokens(email, 60)) >= PER_EMAIL_PER_HOUR ||
-    (ipHash !== null && (await ctx.store.countLoginTokensByIp(ipHash, 60)) >= PER_IP_PER_HOUR) ||
-    (await ctx.store.countLoginTokens(null, 60)) >= GLOBAL_PER_HOUR;
-  if (tooMany) return { status: 200, body: { ok: true, message } };
+const cleanEmail = (raw: unknown) => (typeof raw === "string" ? raw.trim().toLowerCase() : "");
+const validEmail = (email: string) => email.length <= 254 && EMAIL.test(email);
 
-  const token = newToken();
-  await ctx.store.createLoginToken(hashToken(token), email, ipHash);
-  try {
-    await sendLoginEmail(ctx.cfg, ctx.fetch, email, `${ctx.cfg.appUrl}/?token=${token}`);
-  } catch {
-    return { status: 502, body: { error: "No se pudo enviar el email. Inténtalo de nuevo en unos minutos." } };
-  }
-  return { status: 200, body: { ok: true, message } };
-}
-
-export async function verifyLogin(ctx: Ctx, token: unknown): Promise<BillingReply> {
-  const email = typeof token === "string" && token.length < 200 ? await ctx.store.consumeLoginToken(hashToken(token)) : null;
-  if (!email) return { status: 400, body: { error: "El enlace ha caducado o ya se usó. Pide uno nuevo." } };
-
-  let user: Account;
+async function startSession(ctx: Ctx, user: Account): Promise<BillingReply> {
   const session = newToken();
-  try {
-    user = await ctx.store.upsertUser(email);
-    await ctx.store.createSession(hashToken(session), user.id);
-  } catch (error) {
-    await ctx.store.releaseLoginToken(hashToken(token as string)).catch(() => {});
-    throw error;
-  }
+  await ctx.store.createSession(hashToken(session), user.id);
   return { status: 200, body: { ok: true, email: user.email }, cookie: { value: session, maxAge: SESSION_DAYS * 86400 } };
 }
 
-/** Dice a quién pertenece el enlace sin gastarlo, para que la página pida confirmación antes de entrar. */
-export async function peekLogin(ctx: Ctx, token: unknown): Promise<BillingReply> {
-  const email = typeof token === "string" && token.length < 200 ? await ctx.store.peekLoginToken(hashToken(token)) : null;
-  return email
-    ? { status: 200, body: { email } }
-    : { status: 400, body: { error: "El enlace ha caducado o ya se usó. Pide uno nuevo." } };
+export async function register(ctx: Ctx, rawEmail: unknown, password: unknown, ip: string | null = null): Promise<BillingReply> {
+  const email = cleanEmail(rawEmail);
+  if (!validEmail(email)) return { status: 400, body: { error: "Introduce un email válido." } };
+  if (typeof password !== "string" || password.length < MIN_PASSWORD) {
+    return { status: 400, body: { error: `La contraseña debe tener al menos ${MIN_PASSWORD} caracteres.` } };
+  }
+  if (password.length > 200) return { status: 400, body: { error: "La contraseña es demasiado larga." } };
+
+  const ipHash = ip ? hashToken(ip) : null;
+  if (ipHash && (await ctx.store.countRegistrations(ipHash, 60)) >= SIGNUPS_PER_IP_PER_HOUR) return tooMany;
+  const user = await ctx.store.createUserWithPassword(email, await hashPassword(password));
+  if (!user) return { status: 409, body: { error: "Ya existe una cuenta con ese email. Inicia sesión." } };
+  await ctx.store.recordAttempt(null, ipHash, true);
+  return startSession(ctx, user);
+}
+
+export async function login(ctx: Ctx, rawEmail: unknown, password: unknown, ip: string | null = null): Promise<BillingReply> {
+  const email = cleanEmail(rawEmail);
+  if (!validEmail(email) || typeof password !== "string" || !password || password.length > 200) {
+    return { status: 400, body: { error: "Introduce tu email y tu contraseña." } };
+  }
+  const ipHash = ip ? hashToken(ip) : null;
+  if (
+    (await ctx.store.countFailedAttempts(email, null, WINDOW_MIN)) >= FAILS_PER_EMAIL ||
+    (ipHash !== null && (await ctx.store.countFailedAttempts(null, ipHash, WINDOW_MIN)) >= FAILS_PER_IP)
+  ) return tooMany;
+
+  const found = await ctx.store.getCredentials(email);
+  const ok = await checkPassword(password, found?.password_hash ?? null);
+  if (!found || !ok) {
+    await ctx.store.recordAttempt(email, ipHash, false);
+    return { status: 401, body: { error: "Email o contraseña incorrectos." } };
+  }
+  return startSession(ctx, found);
 }
 
 export async function logout(ctx: Ctx, sessionToken: string | undefined): Promise<BillingReply> {

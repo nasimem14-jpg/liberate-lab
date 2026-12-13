@@ -23,9 +23,9 @@ function capture(response: unknown = { id: "cs_1", url: "https://checkout.stripe
 test("sin BILLING_ENABLED los cobros están apagados; activados pero incompletos, falla cerrado", () => {
   assert.equal(billingMode({}).mode, "off");
   assert.equal(billingMode({ ...env, BILLING_ENABLED: "false" }).mode, "off");
-  const bad = billingMode({ ...env, STRIPE_SECRET_KEY: "", RESEND_API_KEY: undefined });
+  const bad = billingMode({ ...env, STRIPE_SECRET_KEY: "" });
   assert.equal(bad.mode, "misconfigured");
-  assert.deepEqual((bad as any).missing, ["STRIPE_SECRET_KEY", "RESEND_API_KEY"]);
+  assert.deepEqual((bad as any).missing, ["STRIPE_SECRET_KEY"]);
   assert.equal(billingMode({ ...env, APP_URL: "http://app.ejemplo.es" }).mode, "misconfigured");
   assert.equal(config().appUrl, "https://app.ejemplo.es");
   assert.equal(config().monthlyLimit, 50);

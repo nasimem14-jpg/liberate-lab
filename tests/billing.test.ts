@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createHmac, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { billingMode } from "../lib/billing/config";
-import { authenticate, createPaidAudit, logout, me, ownsJob, requestLogin, startCheckout, stripeWebhook, verifyLogin, type Ctx } from "../lib/billing/service";
+import { authenticate, createPaidAudit, logout, me, login, ownsJob, register, startCheckout, stripeWebhook, type Ctx } from "../lib/billing/service";
 import { createBillingStore } from "../lib/billing/store";
 import { hashToken } from "../lib/billing/tokens";
 import { handleStripeEvent, type StripeEvent } from "../lib/billing/webhook";
@@ -65,6 +65,7 @@ before(async () => {
   if (skip) return;
   await psql(await readFile(new URL("../migrations/001_audit_jobs.sql", import.meta.url), "utf8"));
   await psql(await readFile(new URL("../migrations/002_billing.sql", import.meta.url), "utf8"));
+  await psql(await readFile(new URL("../migrations/003_password_login.sql", import.meta.url), "utf8"));
 });
 
 test("la migración 002 se puede repetir y no toca las auditorías anteriores", { skip }, async () => {
@@ -77,41 +78,50 @@ test("la migración 002 se puede repetir y no toca las auditorías anteriores", 
   assert.equal(job!.user_id, null);
 });
 
-test("enlace de acceso: normaliza el email, sirve una vez, caduca y crea sesión", { skip }, async () => {
-  const { ctx, calls } = ctxFor();
+test("registro y acceso con contraseña: normaliza el email, crea sesión y guarda solo hashes", { skip }, async () => {
+  const { ctx } = ctxFor();
   const email = `a${randomUUID()}@ejemplo.es`;
-  assert.equal((await requestLogin(ctx, "no-es-un-email")).status, 400);
+  assert.equal((await register(ctx, "no-es-un-email", "contraseña-larga-1")).status, 400);
+  assert.equal((await register(ctx, email, "corta")).status, 400);
 
-  assert.equal((await requestLogin(ctx, ` ${email.toUpperCase()} `)).status, 200);
-  const sent = JSON.parse(calls[0].body);
-  assert.deepEqual(sent.to, [email]);
-  const token = /token=([\w-]+)/.exec(sent.text)![1];
-  assert.ok(sent.text.includes("https://app.ejemplo.es/?token="));
+  const made = await register(ctx, ` ${email.toUpperCase()} `, "contraseña-larga-1");
+  assert.equal(made.status, 200);
+  assert.equal((await authenticate(ctx, made.cookie!.value))!.email, email);
+  assert.equal((await register(ctx, email, "otra-contraseña-2")).status, 409, "el email ya existe");
 
-  const ok = await verifyLogin(ctx, token);
+  const ok = await login(ctx, email.toUpperCase(), "contraseña-larga-1");
   assert.equal(ok.status, 200);
-  assert.equal((await authenticate(ctx, ok.cookie!.value))!.email, email);
-  assert.equal((await verifyLogin(ctx, token)).status, 400, "el enlace solo sirve una vez");
+  assert.equal((await login(ctx, email, "contraseña-larga-2")).status, 401);
+  assert.equal((await login(ctx, `nadie${randomUUID()}@ejemplo.es`, "contraseña-larga-1")).status, 401);
+  assert.equal((await login(ctx, email, "")).status, 400);
   assert.equal(await authenticate(ctx, "inventado"), null);
 
-  await requestLogin(ctx, email);
-  const second = /token=([\w-]+)/.exec(JSON.parse(calls[1].body).text)![1];
-  await psql(`UPDATE liberate_login_tokens SET expires_at = now() - interval '1 second' WHERE token_hash = '${hashToken(second)}'`);
-  assert.equal((await verifyLogin(ctx, second)).status, 400, "caducado");
-
+  const row = (await query("SELECT password_hash FROM liberate_users WHERE email = $1", [email]))[0];
+  assert.ok(row.password_hash.startsWith("scrypt$") && !row.password_hash.includes("contraseña"));
   await logout(ctx, ok.cookie!.value);
   assert.equal(await authenticate(ctx, ok.cookie!.value), null);
   const stored = await query("SELECT token_hash FROM liberate_sessions WHERE token_hash = $1", [ok.cookie!.value]);
   assert.equal(stored.length, 0, "en la base solo se guarda el hash");
 });
 
-test("limita los enlaces por email y no revela si la cuenta existe", { skip }, async () => {
-  const { ctx, calls } = ctxFor();
-  const email = `l${randomUUID()}@ejemplo.es`;
-  const replies: Awaited<ReturnType<typeof requestLogin>>[] = [];
-  for (let i = 0; i < 7; i++) replies.push(await requestLogin(ctx, email));
-  assert.equal(calls.length, 5);
-  assert.ok(replies.every(r => r.status === 200 && r.body.message === replies[0].body.message));
+test("frena los intentos fallidos por email y por IP, y los registros por IP", { skip }, async () => {
+  const { ctx } = ctxFor();
+  const email = `f${randomUUID()}@ejemplo.es`;
+  await register(ctx, email, "contraseña-larga-1");
+  for (let i = 0; i < 10; i++) assert.equal((await login(ctx, email, `mala-${i}-contraseña`)).status, 401);
+  assert.equal((await login(ctx, email, "contraseña-larga-1")).status, 429, "bloqueado tras 10 fallos");
+
+  const ip = `198.51.100.${Math.floor(Math.random() * 200)}`;
+  const codes: number[] = [];
+  for (let i = 0; i < 32; i++) codes.push((await login(ctx, `y${i}${randomUUID()}@ejemplo.es`, "x-contraseña-larga", ip)).status);
+  assert.equal(codes.filter(c => c === 401).length, 30);
+  assert.equal(codes[31], 429);
+
+  const ip2 = `203.0.113.${Math.floor(Math.random() * 200)}`;
+  const signups: number[] = [];
+  for (let i = 0; i < 12; i++) signups.push((await register(ctx, `r${i}${randomUUID()}@ejemplo.es`, "contraseña-larga-1", ip2)).status);
+  assert.equal(signups.filter(c => c === 200).length, 10);
+  assert.equal(signups[11], 429);
 });
 
 test("el webhook exige una firma válida", { skip }, async () => {
@@ -351,21 +361,4 @@ test("suscripciones ajenas sin asignar se ignoran; las de la app con usuario des
   const untagged = subEvent(randomUUID(), `sub_${randomUUID()}`, { metadata: {}, customer: "cus_nadie" });
   assert.equal(await handleStripeEvent(untagged, store, ctx.cfg), "ignored");
   await assert.rejects(handleStripeEvent(subEvent(randomUUID(), `sub_${randomUUID()}`, { customer: "cus_nadie" }), store, ctx.cfg), /desconocido/);
-});
-
-test("comprobar un enlace no lo gasta, y los límites por IP funcionan", { skip }, async () => {
-  const { ctx, calls } = ctxFor();
-  const { peekLogin } = await import("../lib/billing/service");
-  const email = `p${randomUUID()}@ejemplo.es`;
-  await requestLogin(ctx, email, "203.0.113.7");
-  const token = /token=([\w-]+)/.exec(JSON.parse(calls[0].body).text)![1];
-  assert.equal((await peekLogin(ctx, token)).body.email, email);
-  assert.equal((await peekLogin(ctx, token)).status, 200, "sigue disponible");
-  assert.equal((await verifyLogin(ctx, token)).status, 200);
-  assert.equal((await peekLogin(ctx, token)).status, 400, "ya gastado");
-
-  const ip = `198.51.100.${Math.floor(Math.random() * 200)}`;
-  const before = calls.length;
-  for (let i = 0; i < 25; i++) await requestLogin(ctx, `x${i}${randomUUID()}@ejemplo.es`, ip);
-  assert.equal(calls.length - before, 20, "máximo 20 enlaces por hora y por IP");
 });

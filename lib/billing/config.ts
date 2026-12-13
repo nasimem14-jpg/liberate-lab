@@ -8,8 +8,6 @@ export type BillingConfig = {
   webhookSecret: string;
   priceSingle: string;
   priceMonthly: string;
-  resendKey: string;
-  emailFrom: string;
   monthlyLimit: number;
   automaticTax: boolean;
   requireTerms: boolean;
@@ -28,9 +26,7 @@ const REQUIRED = [
   "STRIPE_SECRET_KEY",
   "STRIPE_WEBHOOK_SECRET",
   "STRIPE_PRICE_SINGLE",
-  "STRIPE_PRICE_MONTHLY",
-  "RESEND_API_KEY",
-  "EMAIL_FROM"
+  "STRIPE_PRICE_MONTHLY"
 ] as const;
 
 /**
@@ -56,8 +52,6 @@ export function billingMode(env: Env = process.env): BillingMode {
       webhookSecret: env.STRIPE_WEBHOOK_SECRET!.trim(),
       priceSingle: env.STRIPE_PRICE_SINGLE!.trim(),
       priceMonthly: env.STRIPE_PRICE_MONTHLY!.trim(),
-      resendKey: env.RESEND_API_KEY!.trim(),
-      emailFrom: env.EMAIL_FROM!.trim(),
       monthlyLimit: limit > 0 ? limit : DEFAULT_MONTHLY_LIMIT,
       automaticTax: env.STRIPE_AUTOMATIC_TAX === "true",
       requireTerms: env.STRIPE_REQUIRE_TERMS === "true"

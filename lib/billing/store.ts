@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { Query } from "../audit/store";
-import { LOGIN_MINUTES, SESSION_DAYS } from "./tokens";
+import { SESSION_DAYS } from "./tokens";
 
 export type Account = { id: string; email: string; stripe_customer_id: string | null };
 type When = string | Date;
@@ -40,55 +40,44 @@ const ACTIVE = "status IN ('active','trialing') AND current_period_end + interva
 
 export function createBillingStore(query: Query) {
   return {
-    // ---- acceso por enlace
-    async countLoginTokens(email: string | null, minutes: number): Promise<number> {
+    // ---- acceso con contraseña
+    async recordAttempt(email: string | null, ipHash: string | null, ok: boolean): Promise<void> {
+      await query("DELETE FROM liberate_auth_attempts WHERE created_at < now() - interval '1 day'");
+      await query("INSERT INTO liberate_auth_attempts (email, ip_hash, ok) VALUES ($1, $2, $3::boolean)", [email, ipHash, ok]);
+    },
+
+    /** Intentos fallidos recientes de un email o de una IP (el que no se pasa no filtra). */
+    async countFailedAttempts(email: string | null, ipHash: string | null, minutes: number): Promise<number> {
       const rows = await query(
-        `SELECT count(*)::int AS n FROM liberate_login_tokens
-          WHERE ($1::text IS NULL OR email = $1::text) AND created_at > clock_timestamp() - make_interval(mins => $2::int)`,
-        [email, minutes]
+        `SELECT count(*)::int AS n FROM liberate_auth_attempts
+          WHERE ok = false AND created_at > clock_timestamp() - make_interval(mins => $3::int)
+            AND ($1::text IS NULL OR email = $1::text) AND ($2::text IS NULL OR ip_hash = $2::text)`,
+        [email, ipHash, minutes]
       );
       return Number(rows[0]?.n ?? 0);
     },
 
-    async countLoginTokensByIp(ipHash: string, minutes: number): Promise<number> {
+    async countRegistrations(ipHash: string, minutes: number): Promise<number> {
       const rows = await query(
-        "SELECT count(*)::int AS n FROM liberate_login_tokens WHERE ip_hash = $1 AND created_at > clock_timestamp() - make_interval(mins => $2::int)",
+        "SELECT count(*)::int AS n FROM liberate_auth_attempts WHERE ok = true AND email IS NULL AND ip_hash = $1 AND created_at > clock_timestamp() - make_interval(mins => $2::int)",
         [ipHash, minutes]
       );
       return Number(rows[0]?.n ?? 0);
     },
 
-    /** Email del enlace si sigue siendo válido, sin gastarlo (para pedir confirmación antes de entrar). */
-    async peekLoginToken(hash: string): Promise<string | null> {
+    /** Crea la cuenta; devuelve null si el email ya existe. */
+    async createUserWithPassword(email: string, passwordHash: string): Promise<Account | null> {
       const rows = await query(
-        "SELECT email FROM liberate_login_tokens WHERE token_hash = $1 AND used_at IS NULL AND expires_at > clock_timestamp()",
-        [hash]
+        `INSERT INTO liberate_users (id, email, password_hash) VALUES ($1::uuid, $2, $3)
+         ON CONFLICT (email) DO NOTHING RETURNING id, email, stripe_customer_id`,
+        [randomUUID(), email, passwordHash]
       );
-      return rows[0]?.email ?? null;
+      return rows[0] ?? null;
     },
 
-    /** Si algo falla justo después de gastar el enlace, se devuelve para que el usuario pueda reintentar. */
-    async releaseLoginToken(hash: string): Promise<void> {
-      await query("UPDATE liberate_login_tokens SET used_at = NULL WHERE token_hash = $1", [hash]);
-    },
-
-    async createLoginToken(hash: string, email: string, ipHash: string | null = null): Promise<void> {
-      await query("DELETE FROM liberate_login_tokens WHERE expires_at < now() - interval '1 day'");
-      await query(
-        `INSERT INTO liberate_login_tokens (token_hash, email, expires_at, ip_hash)
-         VALUES ($1, $2, clock_timestamp() + make_interval(mins => $3::int), $4)`,
-        [hash, email, LOGIN_MINUTES, ipHash]
-      );
-    },
-
-    /** Un enlace solo sirve una vez: el UPDATE lo marca y lo devuelve en un único paso. */
-    async consumeLoginToken(hash: string): Promise<string | null> {
-      const rows = await query(
-        `UPDATE liberate_login_tokens SET used_at = clock_timestamp()
-          WHERE token_hash = $1 AND used_at IS NULL AND expires_at > clock_timestamp() RETURNING email`,
-        [hash]
-      );
-      return rows[0]?.email ?? null;
+    async getCredentials(email: string): Promise<(Account & { password_hash: string | null }) | null> {
+      const rows = await query("SELECT id, email, stripe_customer_id, password_hash FROM liberate_users WHERE email = $1", [email]);
+      return rows[0] ?? null;
     },
 
     async upsertUser(email: string): Promise<Account> {

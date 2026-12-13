@@ -48,7 +48,9 @@ Plan de un solo uso (1 € + impuestos, una auditoría) y plan mensual (15 € +
 5. **Código de descuento:** crea un cupón y un código promocional en Stripe. Se escribe en la pantalla de pago; no hay que tocar el código.
 
 ### Variables de entorno nuevas (no cambian las existentes)
-`BILLING_ENABLED=true`, `APP_URL` (origen https, sin ruta), `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PRICE_SINGLE`, `STRIPE_PRICE_MONTHLY`, `RESEND_API_KEY`, `EMAIL_FROM` (dominio verificado en Resend), `DATABASE_URL`. Opcionales: `MONTHLY_AUDIT_LIMIT` (50), `STRIPE_AUTOMATIC_TAX`, `STRIPE_REQUIRE_TERMS` (exige aceptar tus condiciones; configura su URL en Stripe).
+`BILLING_ENABLED=true`, `APP_URL` (origen https, sin ruta), `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PRICE_SINGLE`, `STRIPE_PRICE_MONTHLY`, `DATABASE_URL`. Opcionales: `MONTHLY_AUDIT_LIMIT` (50), `STRIPE_AUTOMATIC_TAX`, `STRIPE_REQUIRE_TERMS` (exige aceptar tus condiciones; configura su URL en Stripe).
+
+Acceso: email y contraseña (mínimo 10 caracteres, guardada con scrypt) dentro de la app, sin enviar correos. Aún no hay "he olvidado mi contraseña" (requeriría correo). Precios ya creados en Stripe: `STRIPE_PRICE_SINGLE=price_1UmBnh3HkmNZetSwvPIFr3t5`, `STRIPE_PRICE_MONTHLY=price_1UmBni3HkmNZetSw7vd4Dq1m`.
 
 ### Puesta en marcha
 Copia de seguridad de la base de datos, `DATABASE_URL=... npm run migrate` (la migración 002 solo añade tablas `liberate_*` y columnas opcionales) y después las variables. Prueba con claves `sk_test_` antes de pasar a producción.
