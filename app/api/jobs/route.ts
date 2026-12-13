@@ -3,12 +3,17 @@ import { validateUrl } from "../../../lib/audit/crawl";
 import { getStore } from "../../../lib/audit/db";
 import { defaultModel } from "../../../lib/audit/openai";
 import { createAudit, failure, noDatabase, type Reply } from "../../../lib/audit/service";
+import { gate, send as sendAny } from "../../../lib/billing/http";
+import { createPaidAudit } from "../../../lib/billing/service";
 
 export const runtime = "nodejs";
 
 const send = (reply: Reply) => NextResponse.json(reply.body, { status: reply.status });
 
 export async function POST(request: NextRequest) {
+  const access = await gate(request);
+  if ("reply" in access) return sendAny(access.reply);
+
   const store = getStore();
   if (!store) return send(noDatabase);
 
@@ -25,7 +30,10 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    return send(await createAudit(store, target.toString(), defaultModel()));
+    const reply = access.ctx
+      ? await createPaidAudit(access.ctx, access.user!, target.toString(), defaultModel())
+      : await createAudit(store, target.toString(), defaultModel());
+    return send(reply);
   } catch (error) {
     return send(failure(error));
   }

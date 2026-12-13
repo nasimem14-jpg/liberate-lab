@@ -5,6 +5,7 @@ import { crawlWebsite, validateUrl, type PageEvidence } from "../../../lib/audit
 import { defaultModel, openAiComplete } from "../../../lib/audit/openai";
 import { runPool } from "../../../lib/audit/pool";
 import { evidenceSummary } from "../../../lib/audit/service";
+import { billingMode } from "../../../lib/billing/config";
 import { AGENT_CONCURRENCY, BATCH_SIZE, type AgentResult } from "../../../lib/audit/types";
 
 export const runtime = "nodejs";
@@ -26,6 +27,11 @@ async function runAgents(complete: Complete, evidence: PageEvidence[], batchInde
 }
 
 export async function POST(request: NextRequest) {
+  // Con cobros activados esta ruta sin cuenta quedaría como puerta trasera gratuita: se cierra.
+  if (billingMode().mode !== "off") {
+    return NextResponse.json({ code: "LOGIN_REQUIRED", error: "Inicia sesión para analizar tu web." }, { status: 403 });
+  }
+
   const apiKey = process.env.OPENAI_API_KEY;
 
   if (!apiKey) {

@@ -8,7 +8,7 @@ import type { PageEvidence } from "./crawl";
 export type Reply = { status: number; body: Record<string, unknown> };
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const notFound: Reply = { status: 404, body: { error: "Auditoría no encontrada." } };
+export const notFound: Reply = { status: 404, body: { error: "Auditoría no encontrada." } };
 
 /** Sin base de datos (o sin migrar) la interfaz recurre al modo por lotes. */
 export const noDatabase: Reply = {
